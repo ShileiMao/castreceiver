@@ -93,10 +93,21 @@
        composites the video. The animations above (full-screen gradient, spinning
        ring, box-shadow pulse) otherwise keep repainting behind the video and
        starve decode/render → visible lag. */
-    body.streaming { background: #000; }
-    body.streaming::before { display: none; animation: none; }
-    body.streaming .container { display: none; }
-    body.streaming .container * { animation: none; }
+    body.streaming, body.media { background: #000; }
+    body.streaming::before, body.media::before { display: none; animation: none; }
+    body.streaming .container, body.media .container { display: none; }
+    body.streaming .container *, body.media .container * { animation: none; }
+
+    /* Media mode (web video / YouTube casting) */
+    cast-media-player { display: none; position: fixed; inset: 0; z-index: 10; --theme-hue: 210; --splash-image: none; }
+    body.media.direct cast-media-player { display: block; }
+    #yt { display: none; position: fixed; inset: 0; z-index: 12; background: #000; }
+    body.media.youtube #yt { display: block; }
+    #yt iframe { width: 100%; height: 100%; border: 0; }
+    #mediaError {
+      display: none; position: fixed; left: 50%; bottom: 48px; transform: translateX(-50%); z-index: 20;
+      background: rgba(191,25,42,0.92); color: #fff; padding: 12px 20px; border-radius: 10px; font-size: 1rem;
+    }
 
     #stats {
       position: fixed; left: 12px; bottom: 12px; z-index: 11;
@@ -110,11 +121,14 @@
 <div class="container">
   <div class="ring"><div class="dot"></div></div>
   <div class="title">ShileiCast</div>
-  <div class="version">v0.2.8 · 2026-11-19 · Cast Custom Channel · quality settings</div>
+  <div class="version">v0.3.0 · 2026-11-27 · Cast Custom Channel · web video + queue</div>
   <div id="status">Status: loading…</div>
 </div>
 <video id="remote" autoplay playsinline muted></video>
 <div id="stats"></div>
+<cast-media-player id="player"></cast-media-player>
+<div id="yt"><div id="ytPlayer"></div></div>
+<div id="mediaError"></div>
 
 <script>
   
@@ -130,9 +144,11 @@
     // ── Cast Receiver SDK ─────────────────────────────────────────────────
     const context = cast.framework.CastReceiverContext.getInstance();
 
+    // Only loads started by this page's own queue (customData.projector) may play;
+    // anything else a generic sender sends is ignored.
     context.getPlayerManager().setMessageInterceptor(
         cast.framework.messages.MessageType.LOAD,
-        () => null
+        (request) => (request && request.customData && request.customData.projector) ? request : null
     );
 
     // ── WebRTC ────────────────────────────────────────────────────────────
@@ -314,6 +330,7 @@
                 setStatus('Status: offer received — negotiating…', true);
                 // A new offer replaces any previous connection (e.g. Stop → Start again)
                 if (peer) { peer.close(); exitStreaming(); }
+                Media.stopAll(false);   // mirroring takes over the screen
                 peer = createPeer();
                 await peer.setRemoteDescription(new RTCSessionDescription(msg));
                 const answer = await peer.createAnswer();
@@ -332,6 +349,223 @@
             console.error('message handler error:', e);
         }
     });
+
+
+    // ══ Media mode: web video + YouTube, with a queue that lives here ══════
+    // Protocol on MEDIA_NS (JSON objects; CAF serializes):
+    //   sender → receiver  {type:'media.play', mode:'now'|'next'|'append', item}
+    //                      {type:'media.control', action:'play'|'pause'|'seek'|'next'|'previous'|'jump'|'remove'|'stop', value}
+    //                      {type:'media.hello'}
+    //   receiver → senders {type:'media.state', ...}  (≈1/s and on every change)
+    // item = {id, kind:'direct'|'youtube', url, contentType, title, poster, youtubeID, hlsSegmentFormat}
+    const MEDIA_NS = 'urn:x-cast:com.shilei.cast.media';
+
+    const Media = (() => {
+        const pm = context.getPlayerManager();
+        const E = cast.framework.events.EventType;
+        let queue = [];
+        let index = -1;
+        let error = null;
+        let yt = null, ytReady = false, ytApiLoading = null;
+        let tick = null;
+
+        const current = () => (index >= 0 && index < queue.length) ? queue[index] : null;
+        const errEl = document.getElementById('mediaError');
+
+        function showError(text) {
+            error = text;
+            errEl.textContent = text;
+            errEl.style.display = text ? 'block' : 'none';
+            if (text) setTimeout(() => { if (error === text) { errEl.style.display = 'none'; } }, 6000);
+        }
+
+        function setMode(kind) {
+            document.body.classList.toggle('media', !!kind);
+            document.body.classList.toggle('direct', kind === 'direct');
+            document.body.classList.toggle('youtube', kind === 'youtube');
+        }
+
+        // ── YouTube IFrame API (loaded on first use) ──
+        function loadYouTubeApi() {
+            if (ytApiLoading) return ytApiLoading;
+            ytApiLoading = new Promise((resolve) => {
+                window.onYouTubeIframeAPIReady = () => resolve();
+                const s = document.createElement('script');
+                s.src = 'https://www.youtube.com/iframe_api';
+                document.head.appendChild(s);
+            });
+            return ytApiLoading;
+        }
+
+        async function playYouTube(item, startAt) {
+            await loadYouTubeApi();
+            if (yt && ytReady) {
+                yt.loadVideoById({ videoId: item.youtubeID, startSeconds: startAt || 0 });
+                return;
+            }
+            yt = new YT.Player('ytPlayer', {
+                videoId: item.youtubeID,
+                playerVars: { autoplay: 1, controls: 0, playsinline: 1, rel: 0, start: Math.floor(startAt || 0) },
+                events: {
+                    onReady: (e) => { ytReady = true; e.target.playVideo(); broadcast(); },
+                    onStateChange: (e) => { if (e.data === 0) advance(); else broadcast(); },
+                    onError: (e) => {
+                        const reason = (e.data === 101 || e.data === 150) ? 'The owner does not allow this video to be played outside YouTube'
+                                     : 'YouTube could not play this video';
+                        showError(reason + ' (code ' + e.data + ')');
+                        broadcast();
+                        setTimeout(advance, 3000);
+                    },
+                },
+            });
+        }
+
+        function playDirect(item) {
+            const info = new cast.framework.messages.MediaInformation();
+            info.contentId = item.url;
+            info.contentUrl = item.url;
+            info.contentType = item.contentType || 'video/mp4';
+            info.streamType = cast.framework.messages.StreamType.BUFFERED;
+            if (item.hlsSegmentFormat === 'fmp4') {
+                info.hlsSegmentFormat = cast.framework.messages.HlsSegmentFormat.FMP4;
+                info.hlsVideoSegmentFormat = cast.framework.messages.HlsVideoSegmentFormat.FMP4;
+            }
+            const md = new cast.framework.messages.GenericMediaMetadata();
+            md.title = item.title || '';
+            if (item.poster) md.images = [new cast.framework.messages.Image(item.poster)];
+            info.metadata = md;
+            const req = new cast.framework.messages.LoadRequestData();
+            req.media = info;
+            req.autoplay = true;
+            req.customData = { projector: true, id: item.id };
+            pm.load(req).catch((e) => {
+                showError('The TV could not load this video. The site may block direct playback.');
+                broadcast();
+            });
+        }
+
+        function stopPlayers() {
+            try { if (yt && ytReady) yt.stopVideo(); } catch (e) {}
+            try { pm.stop(); } catch (e) {}
+        }
+
+        function start(i) {
+            if (i < 0 || i >= queue.length) { stopAll(true); return; }
+            index = i;
+            showError(null);
+            const item = queue[i];
+            // Media takes over from mirroring
+            if (peer) { peer.close(); peer = null; exitStreaming(); }
+            stopPlayers();
+            setMode(item.kind);
+            setStatus('Status: playing ' + (item.title || item.url), true);
+            if (item.kind === 'youtube') playYouTube(item, item.startAt); else playDirect(item);
+            broadcast();
+        }
+
+        function advance() {
+            if (index + 1 < queue.length) start(index + 1);
+            else { stopPlayers(); index = queue.length; setMode(null); setStatus('Status: queue finished'); broadcast(); }
+        }
+
+        function stopAll(clear) {
+            stopPlayers();
+            setMode(null);
+            if (clear) { queue = []; index = -1; }
+            broadcast();
+        }
+
+        function play(item, mode) {
+            item.id = item.id || String(Date.now());
+            const playingNow = !!current() && document.body.classList.contains('media');
+            if (mode === 'append') {
+                queue.push(item);
+                if (!playingNow) start(queue.length - 1); else broadcast();
+            } else if (mode === 'next') {
+                const at = Math.max(index + 1, 0);
+                queue.splice(at, 0, item);
+                if (!playingNow) start(at); else broadcast();
+            } else {   // 'now' — replace what is playing
+                const at = Math.max(index + 1, 0);
+                queue.splice(at, 0, item);
+                start(at);
+            }
+        }
+
+        function position() {
+            const item = current();
+            if (!item || !document.body.classList.contains('media')) return { pos: 0, dur: 0, playing: false };
+            if (item.kind === 'youtube') {
+                if (!yt || !ytReady) return { pos: 0, dur: 0, playing: false };
+                return { pos: yt.getCurrentTime() || 0, dur: yt.getDuration() || 0, playing: yt.getPlayerState() === 1 };
+            }
+            const st = pm.getPlayerState();
+            return { pos: pm.getCurrentTimeSec() || 0, dur: pm.getDurationSec() || 0,
+                     playing: st === cast.framework.messages.PlayerState.PLAYING || st === cast.framework.messages.PlayerState.BUFFERING };
+        }
+
+        function control(action, value) {
+            const item = current();
+            switch (action) {
+            case 'play':
+                if (!item && queue.length) { start(0); return; }
+                if (item && item.kind === 'youtube' && yt) yt.playVideo(); else pm.play();
+                break;
+            case 'pause':
+                if (item && item.kind === 'youtube' && yt) yt.pauseVideo(); else pm.pause();
+                break;
+            case 'seek':
+                if (item && item.kind === 'youtube' && yt) yt.seekTo(value, true); else pm.seek(value);
+                break;
+            case 'next': advance(); return;
+            case 'previous': start(Math.max(0, index - 1)); return;
+            case 'jump': start(value); return;
+            case 'remove':
+                if (value < 0 || value >= queue.length) break;
+                queue.splice(value, 1);
+                if (value === index) { index -= 1; advance(); return; }
+                if (value < index) index -= 1;
+                break;
+            case 'stop': stopAll(true); return;
+            }
+            setTimeout(broadcast, 250);
+        }
+
+        function broadcast() {
+            const p = position();
+            const state = {
+                type: 'media.state',
+                mode: document.body.classList.contains('media') ? 'media' : (peer ? 'mirroring' : 'idle'),
+                queue: queue.map(q => ({ id: q.id, kind: q.kind, url: q.url, title: q.title, poster: q.poster || null, youtubeID: q.youtubeID || null, contentType: q.contentType || null })),
+                index, playing: p.playing, position: p.pos, duration: p.dur, error,
+            };
+            try { context.sendCustomMessage(MEDIA_NS, undefined, state); } catch (e) {}
+        }
+
+        pm.addEventListener(E.MEDIA_FINISHED, (e) => {
+            // Only auto-advance when the item really ended (not on stop / replace)
+            if (e && e.endedReason === cast.framework.events.EndedReason.END_OF_STREAM) advance();
+        });
+        pm.addEventListener(E.ERROR, () => {
+            const item = current();
+            if (item && item.kind === 'direct') {
+                showError('Playback failed on the TV. The site may block casting (CORS / sign-in).');
+                broadcast();
+            }
+        });
+        pm.addEventListener([E.PLAYING, E.PAUSE, E.BUFFERING], () => broadcast());
+
+        context.addCustomMessageListener(MEDIA_NS, (event) => {
+            const msg = (typeof event.data === 'string') ? JSON.parse(event.data) : event.data;
+            if (msg.type === 'media.play' && msg.item) play(msg.item, msg.mode || 'now');
+            else if (msg.type === 'media.control') control(msg.action, msg.value);
+            else if (msg.type === 'media.hello') broadcast();
+        });
+
+        tick = setInterval(() => { if (queue.length) broadcast(); }, 1000);
+
+        return { stopAll, broadcast };
+    })();
 
     // ── Start Cast session ────────────────────────────────────────────────
     window.addEventListener('load', () => {
