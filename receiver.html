@@ -121,7 +121,7 @@
 <div class="container">
   <div class="ring"><div class="dot"></div></div>
   <div class="title">ShileiCast</div>
-  <div class="version">v0.3.1 · 2026-11-27 · Cast Custom Channel · queue fixes + debug log</div>
+  <div class="version">v0.3.2 · 2026-11-27 · Cast Custom Channel · relay retry</div>
   <div id="status">Status: loading…</div>
 </div>
 <video id="remote" autoplay playsinline muted></video>
@@ -353,7 +353,8 @@
 
     // ══ Media mode: web video + YouTube, with a queue that lives here ══════
     // Protocol on MEDIA_NS (JSON objects; CAF serializes):
-    //   sender → receiver  {type:'media.play', mode:'now'|'next'|'append', item}
+    //   sender → receiver  {type:'media.play', mode:'now'|'next'|'append'|'replace', item}
+    //                      ('replace' swaps the current item in place, e.g. retry through the phone relay)
     //                      {type:'media.control', action:'play'|'pause'|'seek'|'next'|'previous'|'jump'|'remove'|'stop', value}
     //                      {type:'media.hello'}
     //   receiver → senders {type:'media.state', ...}  (≈1/s and on every change)
@@ -526,7 +527,10 @@
             // Insert after the current item while playing; at the end when idle/stopped/finished.
             const at = playingNow ? index + 1 : queue.length;
             log('info', 'COMMAND media.play', { mode, at, playingNow, queueLength: queue.length, item });
-            if (mode === 'append') {
+            if (mode === 'replace' && current()) {
+                queue[index] = item;
+                start(index);
+            } else if (mode === 'append') {
                 queue.push(item);
                 if (!playingNow) start(queue.length - 1); else broadcast();
             } else {
