@@ -121,7 +121,7 @@
 <div class="container">
   <div class="ring"><div class="dot"></div></div>
   <div class="title">ShileiCast</div>
-  <div class="version">v0.3.0 · 2026-11-27 · Cast Custom Channel · web video + queue</div>
+  <div class="version">v0.3.1 · 2026-11-27 · Cast Custom Channel · queue fixes + debug log</div>
   <div id="status">Status: loading…</div>
 </div>
 <video id="remote" autoplay playsinline muted></video>
@@ -368,6 +368,13 @@
         let error = null;
         let yt = null, ytReady = false, ytApiLoading = null;
         let tick = null;
+        let loadToken = 0;      // bumps on every start(); stale load callbacks are ignored
+
+        // Debug log: TV console + forwarded to the phone (Xcode console, "📺 [receiver]")
+        function log(level, msg, data) {
+            try { console[level === 'error' ? 'error' : 'log']('[media]', msg, data || ''); } catch (e) {}
+            try { context.sendCustomMessage(MEDIA_NS, undefined, { type: 'media.log', level, msg, data: data || null }); } catch (e) {}
+        }
 
         const current = () => (index >= 0 && index < queue.length) ? queue[index] : null;
         const errEl = document.getElementById('mediaError');
@@ -400,9 +407,11 @@
         async function playYouTube(item, startAt) {
             await loadYouTubeApi();
             if (yt && ytReady) {
+                log('info', 'LOAD youtube', { videoId: item.youtubeID, title: item.title || null });
                 yt.loadVideoById({ videoId: item.youtubeID, startSeconds: startAt || 0 });
                 return;
             }
+            log('info', 'LOAD youtube', { videoId: item.youtubeID, title: item.title || null });
             yt = new YT.Player('ytPlayer', {
                 videoId: item.youtubeID,
                 playerVars: { autoplay: 1, controls: 0, playsinline: 1, rel: 0, start: Math.floor(startAt || 0) },
@@ -410,6 +419,7 @@
                     onReady: (e) => { ytReady = true; e.target.playVideo(); broadcast(); },
                     onStateChange: (e) => { if (e.data === 0) advance(); else broadcast(); },
                     onError: (e) => {
+                        log('error', 'YOUTUBE ERROR', { code: e.data, videoId: (current() || {}).youtubeID || null });
                         const reason = (e.data === 101 || e.data === 150) ? 'The owner does not allow this video to be played outside YouTube'
                                      : 'YouTube could not play this video';
                         showError(reason + ' (code ' + e.data + ')');
@@ -420,7 +430,7 @@
             });
         }
 
-        function playDirect(item) {
+        function playDirect(item, token) {
             const info = new cast.framework.messages.MediaInformation();
             info.contentId = item.url;
             info.contentUrl = item.url;
@@ -438,7 +448,25 @@
             req.media = info;
             req.autoplay = true;
             req.customData = { projector: true, id: item.id };
-            pm.load(req).catch((e) => {
+            log('info', 'LOAD direct', { url: item.url, contentType: info.contentType,
+                                         hlsSegmentFormat: item.hlsSegmentFormat || null, title: item.title || null });
+            pm.load(req).then(() => {
+                if (token !== loadToken) return;
+                log('info', 'LOAD accepted', { state: pm.getPlayerState() });
+                // Watchdog: a load can be accepted and still never start (blocked segments, codec)
+                setTimeout(() => {
+                    if (token !== loadToken) return;
+                    const st = pm.getPlayerState();
+                    if (st === cast.framework.messages.PlayerState.IDLE) {
+                        log('error', 'Playback did not start within 12 s', { state: st });
+                        showError('The TV did not start playing. The site may block playback on other devices.');
+                        broadcast();
+                    }
+                }, 12000);
+            }).catch((e) => {
+                if (token !== loadToken) return;   // superseded by a newer start()
+                log('error', 'LOAD rejected', { detailedErrorCode: e && e.detailedErrorCode, reason: e && e.reason,
+                                                type: e && e.type, message: String(e && (e.message || e)) });
                 showError('The TV could not load this video. The site may block direct playback.');
                 broadcast();
             });
@@ -450,25 +478,42 @@
         }
 
         function start(i) {
-            if (i < 0 || i >= queue.length) { stopAll(true); return; }
+            if (i < 0 || i >= queue.length) {
+                log('error', 'start() index out of range', { i, length: queue.length });
+                return;
+            }
+            const token = ++loadToken;
             index = i;
             showError(null);
             const item = queue[i];
+            log('info', 'START', { index: i, kind: item.kind, title: item.title || null });
             // Media takes over from mirroring
             if (peer) { peer.close(); peer = null; exitStreaming(); }
-            stopPlayers();
+            // Only stop the OTHER player. Calling pm.stop() right before pm.load() races:
+            // the async stop can cancel the new load, leaving the queue "playing" with a blank TV.
+            if (item.kind === 'youtube') {
+                try { if (pm.getPlayerState() !== cast.framework.messages.PlayerState.IDLE) pm.stop(); } catch (e) {}
+            } else {
+                try { if (yt && ytReady) yt.stopVideo(); } catch (e) {}
+            }
             setMode(item.kind);
             setStatus('Status: playing ' + (item.title || item.url), true);
-            if (item.kind === 'youtube') playYouTube(item, item.startAt); else playDirect(item);
+            if (item.kind === 'youtube') playYouTube(item, item.startAt); else playDirect(item, token);
             broadcast();
         }
 
         function advance() {
             if (index + 1 < queue.length) start(index + 1);
-            else { stopPlayers(); index = queue.length; setMode(null); setStatus('Status: queue finished'); broadcast(); }
+            else {
+                // Stay on the last item (index past the end broke the next "Cast now").
+                stopPlayers(); index = queue.length - 1; setMode(null);
+                setStatus('Status: queue finished'); log('info', 'Queue finished'); broadcast();
+            }
         }
 
         function stopAll(clear) {
+            log('info', 'STOP', { clearQueue: !!clear });
+            loadToken++;
             stopPlayers();
             setMode(null);
             if (clear) { queue = []; index = -1; }
@@ -478,17 +523,15 @@
         function play(item, mode) {
             item.id = item.id || String(Date.now());
             const playingNow = !!current() && document.body.classList.contains('media');
+            // Insert after the current item while playing; at the end when idle/stopped/finished.
+            const at = playingNow ? index + 1 : queue.length;
+            log('info', 'COMMAND media.play', { mode, at, playingNow, queueLength: queue.length, item });
             if (mode === 'append') {
                 queue.push(item);
                 if (!playingNow) start(queue.length - 1); else broadcast();
-            } else if (mode === 'next') {
-                const at = Math.max(index + 1, 0);
+            } else {
                 queue.splice(at, 0, item);
-                if (!playingNow) start(at); else broadcast();
-            } else {   // 'now' — replace what is playing
-                const at = Math.max(index + 1, 0);
-                queue.splice(at, 0, item);
-                start(at);
+                if (mode === 'now' || !playingNow) start(at); else broadcast();
             }
         }
 
@@ -505,6 +548,7 @@
         }
 
         function control(action, value) {
+            log('info', 'COMMAND media.control', { action, value: value === undefined ? null : value });
             const item = current();
             switch (action) {
             case 'play':
@@ -546,14 +590,21 @@
             // Only auto-advance when the item really ended (not on stop / replace)
             if (e && e.endedReason === cast.framework.events.EndedReason.END_OF_STREAM) advance();
         });
-        pm.addEventListener(E.ERROR, () => {
+        pm.addEventListener(E.ERROR, (e) => {
             const item = current();
+            log('error', 'PLAYER ERROR', { detailedErrorCode: e && e.detailedErrorCode, severity: e && e.severity,
+                                            reason: e && e.reason, error: e && e.error ? String(e.error.message || e.error.code || e.error) : null,
+                                            url: item ? item.url : null });
             if (item && item.kind === 'direct') {
                 showError('Playback failed on the TV. The site may block casting (CORS / sign-in).');
                 broadcast();
             }
         });
-        pm.addEventListener([E.PLAYING, E.PAUSE, E.BUFFERING], () => broadcast());
+        pm.addEventListener([E.PLAYING, E.PAUSE, E.BUFFERING], (e) => { log('info', 'PLAYER ' + e.type); broadcast(); });
+        pm.addEventListener(E.MEDIA_STATUS, (e) => {
+            const ms = e && e.mediaStatus;
+            if (ms && ms.idleReason) log('info', 'PLAYER idle', { idleReason: ms.idleReason });
+        });
 
         context.addCustomMessageListener(MEDIA_NS, (event) => {
             const msg = (typeof event.data === 'string') ? JSON.parse(event.data) : event.data;
