@@ -115,6 +115,13 @@
       background: rgba(191,25,42,0.92); color: #fff; padding: 12px 20px; border-radius: 10px; font-size: 1rem;
     }
 
+    #mirrorPaused {
+      display: none; position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,0.72);
+      color: #fff; font-size: 1.6rem; text-align: center; align-items: center; justify-content: center;
+      flex-direction: column; gap: 14px;
+    }
+    #mirrorPaused small { font-size: 1rem; color: #bbb; }
+    body.mirror-paused #mirrorPaused { display: flex; }
     #stats {
       position: fixed; left: 12px; bottom: 12px; z-index: 11;
       font-size: 0.8rem; color: #0f0; background: rgba(0,0,0,0.6);
@@ -127,7 +134,7 @@
 <div class="container">
   <div class="ring"><div class="dot"></div></div>
   <div class="title">ShileiCast</div>
-  <div class="version">v0.8.1 · 2026-11-28 · Rotate / zoom (photos too), frees the TV when the phone leaves</div>
+  <div class="version">v0.9.0 · 2026-11-28 · Mirroring: device audio, low-latency mode, pause when the phone locks</div>
   <div id="status">Status: loading…</div>
 </div>
 <video id="remote" autoplay playsinline muted></video>
@@ -136,6 +143,7 @@
 <div id="yt"><div id="ytPlayer"></div></div>
 <div id="imageStage"><img id="imgA" alt=""><img id="imgB" alt=""></div>
 <div id="mediaError"></div>
+<div id="mirrorPaused">Mirroring paused<small>Open Projector on your iPhone to continue</small></div>
 
 <script>
   
@@ -272,30 +280,56 @@
     }
 
     function exitStreaming() {
+        // A paused mirror keeps its message (the phone reconnects when it comes back).
         document.body.classList.remove('streaming');
         video.style.display = 'none';
         if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
     }
 
+    // Mirroring mode from the phone: low latency (no buffering) or smooth (~120 ms buffer,
+    // better for video), and whether to play the phone's sound.
+    const mirrorMode = { lowLatency: true, audio: false };
+    let mirrorReceivers = [];
+    function applyLatency(receiver) {
+        // jitterBufferTarget (newer Chrome, ms) and playoutDelayHint (older Cast firmware, s)
+        // are both hints; unsupported ones are ignored.
+        const ms = mirrorMode.lowLatency ? 0 : 120;
+        try {
+            if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = ms;
+            if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = ms / 1000;
+        } catch (e) { console.warn('latency hint not applied:', e); }
+    }
+    function applyMirrorMode() {
+        mirrorReceivers.forEach(applyLatency);
+        video.muted = !mirrorMode.audio;
+        if (!video.paused) video.play().catch(() => {});
+    }
+
     function createPeer() {
         const p = new RTCPeerConnection({ iceServers: [] });
+        mirrorReceivers = [];
 
         p.ontrack = (event) => {
-            // Ask Chrome to keep the jitter buffer as small as possible.
-            // jitterBufferTarget (newer Chrome) and playoutDelayHint (older
-            // Cast firmware) are both hints; unsupported ones are ignored.
-            try {
-                if ('jitterBufferTarget' in event.receiver) event.receiver.jitterBufferTarget = 0;
-                if ('playoutDelayHint' in event.receiver) event.receiver.playoutDelayHint = 0;
-            } catch (e) { console.warn('latency hint not applied:', e); }
+            mirrorReceivers.push(event.receiver);
+            applyLatency(event.receiver);
+            document.body.classList.remove('mirror-paused');
+            if (event.track.kind !== 'video') {         // device audio: plays through the same element
+                video.muted = !mirrorMode.audio;
+                return;
+            }
 
             setStatus('Status: track received — playing', true);
             video.srcObject = event.streams.length > 0
                 ? event.streams[0]
                 : new MediaStream([event.track]);
             video.style.display = 'block';
+            video.muted = !mirrorMode.audio;
             document.body.classList.add('streaming');
-            video.play().catch(e => console.error('play() failed:', e));
+            video.play().catch(e => {
+                // Sound can be refused without a gesture on some firmware: play muted then.
+                console.error('play() failed:', e);
+                video.muted = true; video.play().catch(() => {});
+            });
 
             if (statsTimer) clearInterval(statsTimer);
             lastIn = null;
@@ -348,6 +382,16 @@
                 setStatus('Status: answer sent — waiting for ICE…', true);
             } else if (msg.type === 'candidate' && peer) {
                 await peer.addIceCandidate(new RTCIceCandidate(msg.candidate));
+            } else if (msg.type === 'mode') {
+                mirrorMode.lowLatency = msg.lowLatency !== false;
+                mirrorMode.audio = msg.audio === true;
+                applyMirrorMode();
+            } else if (msg.type === 'paused') {
+                // The phone left the foreground: capture stops. Say so instead of a frozen picture.
+                document.body.classList.add('mirror-paused');
+                setStatus('Status: mirroring paused — open Projector on the iPhone');
+            } else if (msg.type === 'resumed') {
+                document.body.classList.remove('mirror-paused');
             } else if (msg.type === 'quality') {
                 qualityText = `${msg.summary} · ≤${(msg.kbps / 1000).toFixed(1)} Mbps`;
             }
@@ -614,6 +658,7 @@
             log('info', 'START', { index: i, kind: item.kind, title: item.title || null });
             // Media takes over from mirroring
             if (peer) { peer.close(); peer = null; exitStreaming(); }
+            document.body.classList.remove('mirror-paused');
             // Only stop the OTHER player. Calling pm.stop() right before pm.load() races:
             // the async stop can cancel the new load, leaving the queue "playing" with a blank TV.
             clearSlideTimer(); slide.playing = false;
