@@ -108,7 +108,7 @@
     #imageStage { display: none; position: fixed; inset: 0; z-index: 10; background: #000; }
     body.media.image #imageStage { display: block; }
     #imageStage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
-                      opacity: 0; transition: opacity 0.6s ease; }
+                      opacity: 0; transition: opacity 0.6s ease, transform 0.12s linear; }
     #imageStage img.show { opacity: 1; }
     #mediaError {
       display: none; position: fixed; left: 50%; bottom: 48px; transform: translateX(-50%); z-index: 20;
@@ -127,7 +127,7 @@
 <div class="container">
   <div class="ring"><div class="dot"></div></div>
   <div class="title">ShileiCast</div>
-  <div class="version">v0.7.0 · 2026-11-28 · Library slides (documents as page images)</div>
+  <div class="version">v0.8.0 · 2026-11-28 · Rotate / zoom, frees the TV when the phone leaves</div>
   <div id="status">Status: loading…</div>
 </div>
 <video id="remote" autoplay playsinline muted></video>
@@ -364,7 +364,9 @@
     //                      ('replace' swaps the current item in place, e.g. retry through the phone relay)
     //                      {type:'media.control', action:'play'|'pause'|'seek'|'next'|'previous'|'jump'|'remove'|'stop', value}
     //                      {type:'media.hello'}
-    //                      {type:'media.present', item, preload:[url]}   (Library slides: the phone drives; queue = [item])
+    //                      {type:'media.present', item, preload:[url], view}   (Library slides: the phone drives; queue = [item])
+    //                      {type:'media.view', view}   view = {rotate: 0|90|180|270, scale, x, y}: rotates the current
+    //                      image/video, or zooms so the point (x, y) (0–1 of the picture) is centred at `scale`
     //   receiver → senders {type:'media.state', ...}  (≈1/s and on every change)
     // Library documents arrive as images too: the phone draws each screen of pages as a JPEG.
     // item = {id, kind:'direct'|'youtube'|'image', url, contentType, title, poster, youtubeID, hlsSegmentFormat,
@@ -437,6 +439,7 @@
             log('info', 'LOAD image', { url: item.url, slideSeconds: slide.seconds || null, title: item.title || null });
             back.onload = () => {
                 if (token !== loadToken) return;
+                applyView(back, item.view);
                 back.classList.add('show');
                 if (front !== back) front.classList.remove('show');
                 front = back;
@@ -454,10 +457,49 @@
             back.src = item.url;
         }
 
+        // ── Rotate / zoom the current picture or video (phone pinch, rotate button) ──
+        const playerEl = document.getElementById('player');
+        function normalView(v) {
+            v = v || {};
+            const r = ((Math.round((Number(v.rotate) || 0) / 90) * 90) % 360 + 360) % 360;
+            const sc = Math.min(8, Math.max(0.05, Number(v.scale) || 1));
+            const x = Number.isFinite(Number(v.x)) ? Number(v.x) : 0.5, y = Number.isFinite(Number(v.y)) ? Number(v.y) : 0.5;
+            return { rotate: r, scale: sc, x, y };
+        }
+        function applyView(el, v) {
+            if (!el) return;
+            v = normalView(v);
+            const st = el.style;
+            st.left = st.top = st.width = st.height = st.inset = st.transform = st.transformOrigin = '';
+            if (v.rotate === 90 || v.rotate === 270) {
+                // Swap the box so the rotated picture still fits the screen.
+                st.inset = 'auto'; st.left = '50%'; st.top = '50%'; st.width = '100vh'; st.height = '100vw';
+                st.transformOrigin = '50% 50%';
+                st.transform = 'translate(-50%, -50%) rotate(' + v.rotate + 'deg)';
+            } else if (v.rotate === 180) {
+                st.transform = 'rotate(180deg)';
+            } else if (v.scale !== 1 || v.x !== 0.5 || v.y !== 0.5) {
+                st.transformOrigin = '0 0';
+                st.transform = 'translate(' + ((0.5 - v.scale * v.x) * 100) + '%, ' + ((0.5 - v.scale * v.y) * 100) + '%) scale(' + v.scale + ')';
+            }
+        }
+        function viewElement() {
+            const item = current();
+            if (!item) return null;
+            return item.kind === 'image' ? front : item.kind === 'direct' ? playerEl : null;
+        }
+        function setView(v) {
+            const item = current();
+            if (!item) return;
+            item.view = normalView(v);
+            applyView(viewElement(), item.view);
+        }
+
         // ── Library slides: the phone shows one item at a time (swipe on the phone = change here) ──
         let preloaded = [];
-        function present(item, preload) {
+        function present(item, preload, view) {
             item.id = item.id || String(Date.now());
+            if (view) item.view = normalView(view);
             log('info', 'COMMAND media.present', { kind: item.kind, title: item.title || null, preload: (preload || []).length });
             queue = [item];
             start(0);
@@ -574,6 +616,7 @@
                 try { if (yt && ytReady) yt.stopVideo(); } catch (e) {}
             }
             setMode(item.kind);
+            applyView(playerEl, item.kind === 'direct' ? item.view : null);
             setStatus('Status: playing ' + (item.title || item.url), true);
             if (item.kind === 'youtube') playYouTube(item, item.startAt);
             else if (item.kind === 'image') playImage(item, token);
@@ -705,15 +748,59 @@
             if (msg.type === 'media.play' && msg.item) play(msg.item, msg.mode || 'now');
             else if (msg.type === 'media.control') control(msg.action, msg.value);
             else if (msg.type === 'media.hello') broadcast();
-            else if (msg.type === 'media.present' && msg.item) present(msg.item, msg.preload);
+            else if (msg.type === 'media.present' && msg.item) present(msg.item, msg.preload, msg.view);
+            else if (msg.type === 'media.view') setView(msg.view);
         });
+
+        // ── When every phone has gone ──
+        // Pictures, videos and pages served by the phone can't go on without it: stop them at once,
+        // so the video decoder and network are released. Then, if no phone comes back and nothing
+        // is playing for 5 minutes, close this receiver so the Chromecast is free for other apps
+        // (idle timeout is disabled because slides and mirroring keep the Cast player idle).
+        const isLocal = (item) => !!item && (item.isLocal === true ||
+            /^https?:\/\/(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|\[?fe80)/i.test(item.url || ''));
+        let aloneSince = null, aloneTimer = null;
+        function senderCount() { try { return context.getSenders().length; } catch (e) { return 0; } }
+        function onAlone(reason) {
+            log('info', 'All senders left', { reason: reason === undefined ? null : reason });
+            if (isLocal(current())) { stopAll(false); setStatus('Status: Projector disconnected — waiting'); }
+            aloneSince = Date.now();
+            if (aloneTimer) clearInterval(aloneTimer);
+            aloneTimer = setInterval(() => {
+                if (senderCount() > 0) { clearInterval(aloneTimer); aloneTimer = null; aloneSince = null; return; }
+                if (position().playing && !isLocal(current())) { aloneSince = Date.now(); return; }   // a web video plays on
+                if (Date.now() - aloneSince > 5 * 60 * 1000) {
+                    clearInterval(aloneTimer);
+                    console.log('[media] no sender for 5 min: closing the receiver');
+                    try { context.stop(); } catch (e) { window.close(); }
+                }
+            }, 30 * 1000);
+        }
+        function onSenderBack() {
+            if (aloneTimer) { clearInterval(aloneTimer); aloneTimer = null; }
+            aloneSince = null;
+            setTimeout(broadcast, 300);     // the returning phone gets the state straight away
+        }
 
         tick = setInterval(() => { if (queue.length) broadcast(); }, 1000);
 
-        return { stopAll, broadcast };
+        return { stopAll, broadcast, onAlone, onSenderBack, senderCount };
     })();
 
     // ── Start Cast session ────────────────────────────────────────────────
+    context.addEventListener(cast.framework.system.EventType.SENDER_CONNECTED, (e) => {
+        console.log('[receiver] sender connected', e && e.senderId);
+        Media.onSenderBack();
+    });
+    context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, (e) => {
+        console.log('[receiver] sender disconnected', e && e.senderId, e && e.reason);
+        if (Media.senderCount() === 0) {
+            // Mirroring can't continue without the phone either: release the decoder.
+            if (peer) { try { peer.close(); } catch (x) {} peer = null; exitStreaming(); }
+            Media.onAlone(e && e.reason);
+        }
+    });
+
     window.addEventListener('load', () => {
         try {
             const options = new cast.framework.CastReceiverOptions();
