@@ -104,6 +104,12 @@
     #yt { display: none; position: fixed; inset: 0; z-index: 12; background: #000; }
     body.media.youtube #yt { display: block; }
     #yt iframe { width: 100%; height: 100%; border: 0; }
+    /* Library photos and document pages: two layers so slides crossfade */
+    #imageStage { display: none; position: fixed; inset: 0; z-index: 10; background: #000; }
+    body.media.image #imageStage { display: block; }
+    #imageStage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+                      opacity: 0; transition: opacity 0.6s ease; }
+    #imageStage img.show { opacity: 1; }
     #mediaError {
       display: none; position: fixed; left: 50%; bottom: 48px; transform: translateX(-50%); z-index: 20;
       background: rgba(191,25,42,0.92); color: #fff; padding: 12px 20px; border-radius: 10px; font-size: 1rem;
@@ -121,13 +127,14 @@
 <div class="container">
   <div class="ring"><div class="dot"></div></div>
   <div class="title">ShileiCast</div>
-  <div class="version">v0.3.2 · 2026-11-27 · Cast Custom Channel · relay retry</div>
+  <div class="version">v0.4.0 · 2026-11-28 · Library casting (photos, pages, audio)</div>
   <div id="status">Status: loading…</div>
 </div>
 <video id="remote" autoplay playsinline muted></video>
 <div id="stats"></div>
 <cast-media-player id="player"></cast-media-player>
 <div id="yt"><div id="ytPlayer"></div></div>
+<div id="imageStage"><img id="imgA" alt=""><img id="imgB" alt=""></div>
 <div id="mediaError"></div>
 
 <script>
@@ -358,7 +365,8 @@
     //                      {type:'media.control', action:'play'|'pause'|'seek'|'next'|'previous'|'jump'|'remove'|'stop', value}
     //                      {type:'media.hello'}
     //   receiver → senders {type:'media.state', ...}  (≈1/s and on every change)
-    // item = {id, kind:'direct'|'youtube', url, contentType, title, poster, youtubeID, hlsSegmentFormat}
+    // item = {id, kind:'direct'|'youtube'|'image', url, contentType, title, poster, youtubeID, hlsSegmentFormat,
+    //         slideSeconds (images: seconds on screen; absent = stay until Next)}
     const MEDIA_NS = 'urn:x-cast:com.shilei.cast.media';
 
     const Media = (() => {
@@ -391,6 +399,57 @@
             document.body.classList.toggle('media', !!kind);
             document.body.classList.toggle('direct', kind === 'direct');
             document.body.classList.toggle('youtube', kind === 'youtube');
+            document.body.classList.toggle('image', kind === 'image');
+        }
+
+        // ── Images (Library photos, document pages) ──
+        const imgA = document.getElementById('imgA'), imgB = document.getElementById('imgB');
+        let front = imgA;
+        let slide = { timer: null, startedAt: 0, elapsed: 0, seconds: 0, playing: false };
+
+        function clearSlideTimer() { if (slide.timer) clearTimeout(slide.timer); slide.timer = null; }
+        function slideElapsed() { return slide.elapsed + (slide.playing ? Date.now() - slide.startedAt : 0); }
+        function scheduleSlide(token) {
+            clearSlideTimer();
+            slide.startedAt = Date.now();
+            const remaining = Math.max(0, slide.seconds * 1000 - slide.elapsed);
+            slide.timer = setTimeout(() => { if (token === loadToken) advance(); }, remaining);
+        }
+        function pauseImage() {
+            if (!slide.playing) return;
+            slide.elapsed = slideElapsed(); slide.playing = false; clearSlideTimer();
+        }
+        function resumeImage() {
+            if (slide.playing || !(slide.seconds > 0)) return;
+            slide.playing = true; scheduleSlide(loadToken);
+        }
+        function preloadNext() {
+            const next = queue[index + 1];
+            if (next && next.kind === 'image') { const im = new Image(); im.src = next.url; }
+        }
+
+        function playImage(item, token) {
+            clearSlideTimer();
+            slide = { timer: null, startedAt: 0, elapsed: 0, seconds: Number(item.slideSeconds) || 0, playing: false };
+            const back = front === imgA ? imgB : imgA;
+            log('info', 'LOAD image', { url: item.url, slideSeconds: slide.seconds || null, title: item.title || null });
+            back.onload = () => {
+                if (token !== loadToken) return;
+                back.classList.add('show');
+                if (front !== back) front.classList.remove('show');
+                front = back;
+                if (slide.seconds > 0) { slide.playing = true; scheduleSlide(token); }
+                preloadNext();
+                broadcast();
+            };
+            back.onerror = () => {
+                if (token !== loadToken) return;
+                log('error', 'IMAGE ERROR', { url: item.url });
+                showError('The TV could not load this image from the iPhone. Keep Projector open, on the same Wi-Fi.');
+                broadcast();
+                if (slide.seconds > 0) setTimeout(() => { if (token === loadToken) advance(); }, 3000);
+            };
+            back.src = item.url;
         }
 
         // ── YouTube IFrame API (loaded on first use) ──
@@ -441,7 +500,9 @@
                 info.hlsSegmentFormat = cast.framework.messages.HlsSegmentFormat.FMP4;
                 info.hlsVideoSegmentFormat = cast.framework.messages.HlsVideoSegmentFormat.FMP4;
             }
-            const md = new cast.framework.messages.GenericMediaMetadata();
+            const isAudio = (info.contentType || '').indexOf('audio/') === 0;
+            const md = isAudio ? new cast.framework.messages.MusicTrackMediaMetadata()
+                               : new cast.framework.messages.GenericMediaMetadata();
             md.title = item.title || '';
             if (item.poster) md.images = [new cast.framework.messages.Image(item.poster)];
             info.metadata = md;
@@ -474,6 +535,7 @@
         }
 
         function stopPlayers() {
+            clearSlideTimer(); slide.playing = false;
             try { if (yt && ytReady) yt.stopVideo(); } catch (e) {}
             try { pm.stop(); } catch (e) {}
         }
@@ -492,20 +554,28 @@
             if (peer) { peer.close(); peer = null; exitStreaming(); }
             // Only stop the OTHER player. Calling pm.stop() right before pm.load() races:
             // the async stop can cancel the new load, leaving the queue "playing" with a blank TV.
-            if (item.kind === 'youtube') {
+            clearSlideTimer(); slide.playing = false;
+            if (item.kind !== 'direct') {
                 try { if (pm.getPlayerState() !== cast.framework.messages.PlayerState.IDLE) pm.stop(); } catch (e) {}
-            } else {
+            }
+            if (item.kind !== 'youtube') {
                 try { if (yt && ytReady) yt.stopVideo(); } catch (e) {}
             }
             setMode(item.kind);
             setStatus('Status: playing ' + (item.title || item.url), true);
-            if (item.kind === 'youtube') playYouTube(item, item.startAt); else playDirect(item, token);
+            if (item.kind === 'youtube') playYouTube(item, item.startAt);
+            else if (item.kind === 'image') playImage(item, token);
+            else playDirect(item, token);
             broadcast();
         }
 
         function advance() {
             if (index + 1 < queue.length) start(index + 1);
-            else {
+            else if (current() && current().kind === 'image') {
+                // End of a slideshow / document: keep the last image on screen.
+                clearSlideTimer(); slide.playing = false;
+                log('info', 'Queue finished (last image stays on screen)'); broadcast();
+            } else {
                 // Stay on the last item (index past the end broke the next "Cast now").
                 stopPlayers(); index = queue.length - 1; setMode(null);
                 setStatus('Status: queue finished'); log('info', 'Queue finished'); broadcast();
@@ -542,6 +612,9 @@
         function position() {
             const item = current();
             if (!item || !document.body.classList.contains('media')) return { pos: 0, dur: 0, playing: false };
+            if (item.kind === 'image') {
+                return { pos: slideElapsed() / 1000, dur: slide.seconds, playing: slide.playing };
+            }
             if (item.kind === 'youtube') {
                 if (!yt || !ytReady) return { pos: 0, dur: 0, playing: false };
                 return { pos: yt.getCurrentTime() || 0, dur: yt.getDuration() || 0, playing: yt.getPlayerState() === 1 };
@@ -557,12 +630,15 @@
             switch (action) {
             case 'play':
                 if (!item && queue.length) { start(0); return; }
-                if (item && item.kind === 'youtube' && yt) yt.playVideo(); else pm.play();
+                if (item && item.kind === 'image') resumeImage();
+                else if (item && item.kind === 'youtube' && yt) yt.playVideo(); else pm.play();
                 break;
             case 'pause':
-                if (item && item.kind === 'youtube' && yt) yt.pauseVideo(); else pm.pause();
+                if (item && item.kind === 'image') pauseImage();
+                else if (item && item.kind === 'youtube' && yt) yt.pauseVideo(); else pm.pause();
                 break;
             case 'seek':
+                if (item && item.kind === 'image') break;
                 if (item && item.kind === 'youtube' && yt) yt.seekTo(value, true); else pm.seek(value);
                 break;
             case 'next': advance(); return;
