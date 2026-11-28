@@ -110,15 +110,10 @@
     #imageStage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
                       opacity: 0; transition: opacity 0.6s ease; }
     #imageStage img.show { opacity: 1; }
-    /* Library documents: PDF pages rendered here by pdf.js, 1, 2 or 4 (2×2) pages at a time */
+    /* Library documents: each screen of pages arrives as one JPEG drawn by the iPhone */
     #docStage { display: none; position: fixed; inset: 0; z-index: 10; background: #1c1c21; }
     body.media.document #docStage { display: block; }
-    #docStage .spread { position: absolute; inset: 0; display: grid; gap: 2vh; padding: 3vh 3vw; }
-    #docStage .spread.l1 { grid-template-columns: 1fr; grid-template-rows: 1fr; }
-    #docStage .spread.l2 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr; }
-    #docStage .spread.l4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
-    #docStage .cell { display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 0; }
-    #docStage canvas { display: block; background: #fff; box-shadow: 0 6px 28px rgba(0,0,0,0.55); }
+    #docStage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
     #docBadge { position: fixed; right: 28px; bottom: 22px; z-index: 11; display: none; font: 600 18px -apple-system, Roboto, sans-serif;
                 color: #fff; background: rgba(0,0,0,0.55); padding: 6px 14px; border-radius: 999px; transition: opacity 0.4s; }
     body.media.document #docBadge { display: block; }
@@ -143,7 +138,7 @@
 <div class="container">
   <div class="ring"><div class="dot"></div></div>
   <div class="title">ShileiCast</div>
-  <div class="version">v0.5.0 · 2026-11-28 · Library slides + PDF documents</div>
+  <div class="version">v0.6.0 · 2026-11-28 · Documents streamed page by page</div>
   <div id="status">Status: loading…</div>
 </div>
 <video id="remote" autoplay playsinline muted></video>
@@ -383,13 +378,15 @@
     //                      {type:'media.control', action:'play'|'pause'|'seek'|'next'|'previous'|'jump'|'remove'|'stop', value}
     //                      {type:'media.hello'}
     //                      {type:'media.present', item, preload:[url]}   (Library slides: the phone drives; queue = [item])
-    //                      {type:'doc.begin', docId, size, chunks, title} → {type:'doc.accept'} or {type:'doc.ready', cached}
-    //                      {type:'doc.chunk', docId, seq, data(base64)}  → {type:'doc.ack', docId, seq}
-    //                                                                       … then {type:'doc.ready', docId, pages} | {type:'doc.error'}
-    //                      {type:'doc.show', docId, page(0-based first page), layout:1|2|4}
+    //   Documents: the phone draws each screen of pages (1, 2 or 4 pages) as one JPEG and sends only
+    //   the screens around the one shown; this page keeps just those (small memory, fast flips).
+    //                      {type:'doc.keep', docId, keys:[key]}            (drop every other screen)
+    //                      {type:'doc.chunk', docId, key, seq, chunks, data(base64)} → {type:'doc.ack', docId, key, seq}
+    //                                                                         … last one → {type:'doc.have', docId, key}
+    //                      {type:'doc.show', docId, key, label}             (show that screen when it is here)
     //   receiver → senders {type:'media.state', ...}  (≈1/s and on every change)
-    // PDF bytes come over this channel (not http from the phone: an https page may not fetch http).
-    // item = {id, kind:'direct'|'youtube'|'image'|'document', docId, page, layout, url, contentType, title, poster, youtubeID, hlsSegmentFormat,
+    // Document images come over this channel (no dependency on the TV loading http:// from the phone).
+    // item = {id, kind:'direct'|'youtube'|'image'|'document', docId, key, label, url, contentType, title, poster, youtubeID, hlsSegmentFormat,
     //         slideSeconds (images: seconds on screen; absent = stay until Next)}
     const MEDIA_NS = 'urn:x-cast:com.shilei.cast.media';
 
@@ -477,189 +474,92 @@
             back.src = item.url;
         }
 
-        // ── Documents (Library PDFs): bytes arrive in chunks, pdf.js renders pages here ──
-        const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/';
+        // ── Documents (Library): screens of pages arrive as JPEGs; only a few are kept ──
         const docStage = document.getElementById('docStage'), docBadge = document.getElementById('docBadge');
-        let pdfjsLoading = null;
-        let doc = { id: null, title: '', size: 0, total: 0, parts: null, received: 0, pdf: null, pages: 0 };
-        let docView = { page: 0, layout: 1, token: 0 };
-        const pageCache = new Map();    // "docId:page:WxH" → Promise<canvas> (LRU)
+        let docId = null;
+        const screens = new Map();      // key → { parts, received, total, url }
+        let docView = { key: null, label: '' };
         let badgeTimer = null;
-
-        function loadPdfJs() {
-            if (pdfjsLoading) return pdfjsLoading;
-            pdfjsLoading = new Promise((resolve, reject) => {
-                const s = document.createElement('script');
-                s.src = PDFJS + 'pdf.min.js';
-                s.onload = () => {
-                    const lib = window.pdfjsLib || window['pdfjs-dist/build/pdf'];
-                    if (!lib) { pdfjsLoading = null; reject(new Error('pdf.js did not load')); return; }
-                    lib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js';
-                    resolve(lib);
-                };
-                s.onerror = () => { pdfjsLoading = null; reject(new Error('could not download pdf.js')); };
-                document.head.appendChild(s);
-            });
-            return pdfjsLoading;
-        }
 
         function reply(sender, obj) { try { context.sendCustomMessage(MEDIA_NS, sender, obj); } catch (e) {} }
 
-        function releaseDoc() {
-            try { if (doc.pdf) doc.pdf.destroy(); } catch (e) {}
-            pageCache.clear();
-            doc = { id: null, title: '', size: 0, total: 0, parts: null, received: 0, pdf: null, pages: 0 };
+        function docReset(id) {
+            for (const shot of screens.values()) if (shot.url) URL.revokeObjectURL(shot.url);
+            screens.clear();
+            docId = id;
         }
 
-        function docReady(id) { return !!doc.pdf && doc.id === id; }
+        function screenReady(key) { const shot = screens.get(key); return !!(shot && shot.url); }
 
         function showDocLoading(fraction) {
             const pct = Math.round((fraction || 0) * 100);
-            const title = (doc.title || (current() || {}).title || 'document');
-            docStage.innerHTML = '';
             const box = document.createElement('div'); box.id = 'docLoading';
-            const label = document.createElement('div'); label.textContent = 'Receiving “' + title + '” · ' + pct + '%';
+            const label = document.createElement('div'); label.textContent = 'Loading ' + (docView.label ? 'pages ' + docView.label : 'pages') + ' · ' + pct + '%';
             const bar = document.createElement('div'); bar.className = 'bar';
             const fill = document.createElement('div'); fill.style.width = pct + '%'; bar.appendChild(fill);
-            box.appendChild(label); box.appendChild(bar); docStage.appendChild(box);
+            box.appendChild(label); box.appendChild(bar);
+            docStage.replaceChildren(box);
         }
 
-        function docBegin(msg, sender) {
-            if (docReady(msg.docId)) {          // already here (opened again): skip the transfer
-                log('info', 'DOC cached', { docId: msg.docId, pages: doc.pages });
-                reply(sender, { type: 'doc.ready', docId: doc.id, pages: doc.pages, cached: true });
-                return;
+        function docKeep(msg) {
+            if (msg.docId !== docId) docReset(msg.docId);
+            const keep = new Set(msg.keys || []);
+            for (const [key, shot] of screens) {
+                if (keep.has(key)) continue;
+                if (shot.url) URL.revokeObjectURL(shot.url);   // an image already on screen stays drawn
+                screens.delete(key);
             }
-            releaseDoc();
-            doc = { id: msg.docId, title: msg.title || '', size: msg.size, total: msg.chunks,
-                    parts: new Array(msg.chunks), received: 0, pdf: null, pages: 0 };
-            log('info', 'DOC begin', { docId: msg.docId, size: msg.size, chunks: msg.chunks });
-            reply(sender, { type: 'doc.accept', docId: msg.docId });
-            loadPdfJs().catch(() => {});        // download pdf.js while the bytes arrive
-            const item = current();
-            if (item && item.kind === 'document' && item.docId === doc.id) showDocLoading(0);
         }
 
         function docChunk(msg, sender) {
-            if (msg.docId !== doc.id || !doc.parts || doc.parts[msg.seq]) return;
-            const bin = atob(msg.data);
-            const bytes = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            doc.parts[msg.seq] = bytes;
-            doc.received += 1;
-            reply(sender, { type: 'doc.ack', docId: doc.id, seq: msg.seq });
-            const item = current();
-            if (item && item.kind === 'document' && item.docId === doc.id && (doc.received % 8 === 0 || doc.received === doc.total)) {
-                showDocLoading(doc.received / doc.total);
+            if (msg.docId !== docId) docReset(msg.docId);
+            let shot = screens.get(msg.key);
+            if (!shot) { shot = { parts: new Array(msg.chunks), received: 0, total: msg.chunks, url: null }; screens.set(msg.key, shot); }
+            if (!shot.url && !shot.parts[msg.seq]) {
+                const bin = atob(msg.data);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                shot.parts[msg.seq] = bytes;
+                shot.received += 1;
             }
-            if (doc.received === doc.total) finishDoc(sender);
-        }
-
-        async function finishDoc(sender) {
-            const id = doc.id;
-            const all = new Uint8Array(doc.size);
-            let offset = 0;
-            for (const part of doc.parts) { all.set(part, offset); offset += part.length; }
-            doc.parts = null;
-            try {
-                const lib = await loadPdfJs();
-                const pdf = await lib.getDocument({ data: all, isEvalSupported: false }).promise;
-                if (doc.id !== id) { pdf.destroy(); return; }
-                doc.pdf = pdf; doc.pages = pdf.numPages;
-                log('info', 'DOC ready', { docId: id, pages: doc.pages });
-                reply(sender, { type: 'doc.ready', docId: id, pages: doc.pages });
-                const item = current();
-                if (item && item.kind === 'document' && item.docId === id) renderSpread();
-            } catch (e) {
-                log('error', 'DOC ERROR', { docId: id, message: String(e && (e.message || e)) });
-                reply(sender, { type: 'doc.error', docId: id, message: String(e && (e.message || e)) });
-                showError('The TV could not open this document.');
-                broadcast();
+            reply(sender, { type: 'doc.ack', docId, key: msg.key, seq: msg.seq });
+            if (shot.url) return;
+            if (shot.received === shot.total) {
+                shot.url = URL.createObjectURL(new Blob(shot.parts, { type: 'image/jpeg' }));
+                shot.parts = null;
+                reply(sender, { type: 'doc.have', docId, key: msg.key });
+                if (docView.key === msg.key) displayScreen();
+            } else if (docView.key === msg.key) {
+                showDocLoading(shot.received / shot.total);
             }
         }
 
-        function cellSize(layout) {
-            const dpr = Math.min(window.devicePixelRatio || 1, 2);
-            const W = window.innerWidth * dpr, H = window.innerHeight * dpr;
-            const cols = layout === 1 ? 1 : 2, rows = layout === 4 ? 2 : 1;
-            const gap = H * 0.02, padX = W * 0.03, padY = H * 0.03;
-            return { w: (W - 2 * padX - (cols - 1) * gap) / cols, h: (H - 2 * padY - (rows - 1) * gap) / rows, dpr };
-        }
-
-        function renderPage(n, size) {        // n is 1-based
-            const key = doc.id + ':' + n + ':' + Math.round(size.w) + 'x' + Math.round(size.h);
-            if (pageCache.has(key)) { const p = pageCache.get(key); pageCache.delete(key); pageCache.set(key, p); return p; }
-            const pdf = doc.pdf;
-            const promise = pdf.getPage(n).then(async (page) => {
-                const base = page.getViewport({ scale: 1 });
-                const viewport = page.getViewport({ scale: Math.min(size.w / base.width, size.h / base.height) });
-                const canvas = document.createElement('canvas');
-                canvas.width = Math.floor(viewport.width); canvas.height = Math.floor(viewport.height);
-                canvas.style.width = (canvas.width / size.dpr) + 'px'; canvas.style.height = (canvas.height / size.dpr) + 'px';
-                await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-                page.cleanup();
-                return canvas;
-            });
-            promise.catch(() => pageCache.delete(key));
-            pageCache.set(key, promise);
-            while (pageCache.size > 12) pageCache.delete(pageCache.keys().next().value);
-            return promise;
-        }
-
-        function pageNumbers(first, layout) {
-            const nums = [];
-            for (let i = 0; i < layout; i++) if (first + i <= doc.pages) nums.push(first + i);
-            return nums;
-        }
-
-        async function renderSpread() {
+        function displayScreen() {
             const item = current();
             if (!item || item.kind !== 'document') return;
-            if (!docReady(item.docId)) { showDocLoading(doc.total ? doc.received / doc.total : 0); return; }
-            const token = ++docView.token;
-            const layout = docView.layout, size = cellSize(layout);
-            docView.page = Math.max(0, Math.min(docView.page, doc.pages - 1));
-            const nums = pageNumbers(docView.page + 1, layout);
-            let canvases;
-            try { canvases = await Promise.all(nums.map(n => renderPage(n, size))); }
-            catch (e) { log('error', 'DOC render failed', { message: String(e && (e.message || e)) }); return; }
-            if (token !== docView.token) return;
-            const spread = document.createElement('div');
-            spread.className = 'spread l' + layout;
-            for (const canvas of canvases) {
-                const cell = document.createElement('div'); cell.className = 'cell';
-                cell.appendChild(canvas); spread.appendChild(cell);
-            }
-            docStage.replaceChildren(spread);
-            const last = nums[nums.length - 1];
-            docBadge.textContent = (nums.length > 1 ? nums[0] + '–' + last : String(nums[0])) + ' / ' + doc.pages;
-            docBadge.style.opacity = '1';
-            if (badgeTimer) clearTimeout(badgeTimer);
-            badgeTimer = setTimeout(() => { docBadge.style.opacity = '0'; }, 3000);
-            broadcast();
-            // Render the next spread ahead of time so the following flip is instant.
-            setTimeout(() => {
-                if (token !== docView.token) return;
-                for (const n of pageNumbers(docView.page + layout + 1, layout)) renderPage(n, size).catch(() => {});
-            }, 60);
+            const key = docView.key, shot = screens.get(key);
+            if (!shot || !shot.url) { showDocLoading(shot ? shot.received / shot.total : 0); broadcast(); return; }
+            const img = new Image();
+            img.onload = () => {
+                if (docView.key !== key) return;
+                docStage.replaceChildren(img);
+                docBadge.textContent = docView.label || '';
+                docBadge.style.opacity = docView.label ? '1' : '0';
+                if (badgeTimer) clearTimeout(badgeTimer);
+                badgeTimer = setTimeout(() => { docBadge.style.opacity = '0'; }, 3000);
+                broadcast();
+            };
+            img.onerror = () => { log('error', 'DOC image failed', { key }); };
+            img.src = shot.url;
         }
 
         function docShow(msg) {
             const item = current();
             if (!item || item.kind !== 'document' || item.docId !== msg.docId) return;
-            const layout = [1, 2, 4].indexOf(Number(msg.layout)) >= 0 ? Number(msg.layout) : 1;
-            docView.layout = layout; docView.page = Math.max(0, Number(msg.page) || 0);
-            item.page = docView.page; item.layout = layout;
-            log('info', 'DOC show', { page: docView.page + 1, layout });
-            renderSpread();
-        }
-
-        function flipDoc(direction) {
-            if (!doc.pages) return;
-            const next = docView.page + direction * docView.layout;
-            if (next < 0 || next >= doc.pages) return;
-            docView.page = next;
-            renderSpread();
+            docView = { key: msg.key, label: msg.label || '' };
+            item.key = msg.key; item.label = msg.label;
+            log('info', 'DOC show', { key: msg.key, label: msg.label || null, ready: screenReady(msg.key) });
+            displayScreen();
         }
 
         // ── Library slides: the phone shows one item at a time (swipe on the phone = change here) ──
@@ -786,9 +686,9 @@
             if (item.kind === 'youtube') playYouTube(item, item.startAt);
             else if (item.kind === 'image') playImage(item, token);
             else if (item.kind === 'document') {
-                docView.page = Math.max(0, Number(item.page) || 0);
-                docView.layout = [1, 2, 4].indexOf(Number(item.layout)) >= 0 ? Number(item.layout) : 1;
-                renderSpread();
+                if (item.docId !== docId) docReset(item.docId);
+                docView = { key: item.key, label: item.label || '' };
+                displayScreen();
             }
             else playDirect(item, token);
             broadcast();
@@ -870,10 +770,10 @@
                 if (item && item.kind === 'youtube' && yt) yt.seekTo(value, true); else pm.seek(value);
                 break;
             case 'next':
-                if (item && item.kind === 'document' && queue.length === 1) { flipDoc(1); return; }
+                if (item && item.kind === 'document') return;       // pages are turned from the phone
                 advance(); return;
             case 'previous':
-                if (item && item.kind === 'document' && queue.length === 1) { flipDoc(-1); return; }
+                if (item && item.kind === 'document') return;
                 start(Math.max(0, index - 1)); return;
             case 'jump': start(value); return;
             case 'remove':
@@ -897,8 +797,7 @@
             };
             const item = current();
             if (item && item.kind === 'document') {
-                state.doc = { docId: item.docId, page: docView.page, layout: docView.layout, pages: doc.id === item.docId ? doc.pages : 0,
-                              ready: docReady(item.docId) };
+                state.doc = { docId: item.docId, key: docView.key, ready: screenReady(docView.key) };
             }
             try { context.sendCustomMessage(MEDIA_NS, undefined, state); } catch (e) {}
         }
@@ -929,7 +828,7 @@
             else if (msg.type === 'media.control') control(msg.action, msg.value);
             else if (msg.type === 'media.hello') broadcast();
             else if (msg.type === 'media.present' && msg.item) present(msg.item, msg.preload);
-            else if (msg.type === 'doc.begin') docBegin(msg, event.senderId);
+            else if (msg.type === 'doc.keep') docKeep(msg);
             else if (msg.type === 'doc.chunk') docChunk(msg, event.senderId);
             else if (msg.type === 'doc.show') docShow(msg);
         });
