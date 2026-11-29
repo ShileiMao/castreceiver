@@ -134,7 +134,7 @@
 <div class="container">
   <div class="ring"><div class="dot"></div></div>
   <div class="title">ShileiCast</div>
-  <div class="version">v0.9.0 · 2026-11-28 · Mirroring: device audio, low-latency mode, pause when the phone locks</div>
+  <div class="version">v0.9.1 · 2026-11-29 · Mirroring: audio diagnostics, camera</div>
   <div id="status">Status: loading…</div>
 </div>
 <video id="remote" autoplay playsinline muted></video>
@@ -227,11 +227,12 @@
     async function updateStats(p) {
         try {
             const report = await p.getStats();
-            let inbound = null, pair = null;
+            let inbound = null, pair = null, audioIn = null;
             const byId = new Map();
             report.forEach(s => {
                 byId.set(s.id, s);
                 if (s.type === 'inbound-rtp' && s.kind === 'video') inbound = s;
+                if (s.type === 'inbound-rtp' && s.kind === 'audio') audioIn = s;
                 if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s;
             });
             const lines = [];
@@ -263,9 +264,18 @@
 
                     // Feed the sender's adaptive-quality loop
                     const n = v => (v === '-' ? null : Number(v));
+                    // Device audio: is sound arriving, and is the element allowed to play it?
+                    const aPkts = audioIn ? (audioIn.packetsReceived || 0) : 0;
+                    const aEnergy = audioIn ? (audioIn.totalAudioEnergy || 0) : 0;
+                    const aLevel = audioIn && audioIn.audioLevel != null ? audioIn.audioLevel : null;
+                    const prevA = lastAudio; lastAudio = { pkts: aPkts, energy: aEnergy };
                     sendToSender({ type: 'stats', recvFps: Number(recvFps), decFps: Number(decFps),
                                    dropped: cur.drop - prev.drop, lagMs: n(lagMs),
-                                   jitterMs: n(jbMs), decodeMs: n(decMs) });
+                                   jitterMs: n(jbMs), decodeMs: n(decMs),
+                                   audioPackets: prevA ? aPkts - prevA.pkts : 0, audioLevel: aLevel,
+                                   audioEnergy: prevA ? aEnergy - prevA.energy : 0,
+                                   muted: video.muted, audioBlocked: audioPlayBlocked });
+                    if (audioIn) lines.push(`audio ${prevA ? aPkts - prevA.pkts : 0} pkts · level ${aLevel != null ? aLevel.toFixed(2) : '-'}${video.muted ? ' · MUTED' : ''}`);
                 }
                 if (qualityText) lines.push(qualityText);
             }
@@ -289,6 +299,7 @@
     // Mirroring mode from the phone: low latency (no buffering) or smooth (~120 ms buffer,
     // better for video), and whether to play the phone's sound.
     const mirrorMode = { lowLatency: true, audio: false };
+    let lastAudio = null, audioPlayBlocked = false;
     let mirrorReceivers = [];
     function applyLatency(receiver) {
         // jitterBufferTarget (newer Chrome, ms) and playoutDelayHint (older Cast firmware, s)
@@ -301,8 +312,18 @@
     }
     function applyMirrorMode() {
         mirrorReceivers.forEach(applyLatency);
-        video.muted = !mirrorMode.audio;
-        if (!video.paused) video.play().catch(() => {});
+        unmuteIfWanted();
+    }
+    // Sound on needs play() to be allowed unmuted; if it isn't, stay muted and say so.
+    function unmuteIfWanted() {
+        if (!mirrorMode.audio) { video.muted = true; audioPlayBlocked = false; return; }
+        video.muted = false;
+        if (!video.srcObject) return;
+        video.play().then(() => { audioPlayBlocked = false; }).catch(e => {
+            console.error('unmuted play() refused:', e);
+            audioPlayBlocked = true;
+            video.muted = true; video.play().catch(() => {});
+        });
     }
 
     function createPeer() {
@@ -314,7 +335,7 @@
             applyLatency(event.receiver);
             document.body.classList.remove('mirror-paused');
             if (event.track.kind !== 'video') {         // device audio: plays through the same element
-                video.muted = !mirrorMode.audio;
+                unmuteIfWanted();
                 return;
             }
 
@@ -323,13 +344,10 @@
                 ? event.streams[0]
                 : new MediaStream([event.track]);
             video.style.display = 'block';
-            video.muted = !mirrorMode.audio;
             document.body.classList.add('streaming');
-            video.play().catch(e => {
-                // Sound can be refused without a gesture on some firmware: play muted then.
-                console.error('play() failed:', e);
-                video.muted = true; video.play().catch(() => {});
-            });
+            lastAudio = null;
+            unmuteIfWanted();
+            if (!mirrorMode.audio) video.play().catch(e => console.error('play() failed:', e));
 
             if (statsTimer) clearInterval(statsTimer);
             lastIn = null;
