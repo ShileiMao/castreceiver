@@ -134,10 +134,10 @@
 <div class="container">
   <div class="ring"><div class="dot"></div></div>
   <div class="title">ShileiCast</div>
-  <div class="version">v0.9.1 · 2026-11-29 · Mirroring: audio diagnostics, camera</div>
+  <div class="version">v0.9.2 · 2026-11-29 · Mirroring sound: always unmuted, Web Audio fallback</div>
   <div id="status">Status: loading…</div>
 </div>
-<video id="remote" autoplay playsinline muted></video>
+<video id="remote" autoplay playsinline></video>
 <div id="stats"></div>
 <cast-media-player id="player"></cast-media-player>
 <div id="yt"><div id="ytPlayer"></div></div>
@@ -274,8 +274,9 @@
                                    jitterMs: n(jbMs), decodeMs: n(decMs),
                                    audioPackets: prevA ? aPkts - prevA.pkts : 0, audioLevel: aLevel,
                                    audioEnergy: prevA ? aEnergy - prevA.energy : 0,
-                                   muted: video.muted, audioBlocked: audioPlayBlocked });
-                    if (audioIn) lines.push(`audio ${prevA ? aPkts - prevA.pkts : 0} pkts · level ${aLevel != null ? aLevel.toFixed(2) : '-'}${video.muted ? ' · MUTED' : ''}`);
+                                   muted: video.muted, audioBlocked: audioPlayBlocked,
+                                   audioRoute, audioError, paused: video.paused });
+                    if (audioIn) lines.push(`audio ${prevA ? aPkts - prevA.pkts : 0} pkts · level ${aLevel != null ? aLevel.toFixed(2) : '-'} · via ${audioRoute}${video.muted ? ' · element muted' : ''}${audioError ? ' · ' + audioError : ''}`);
                 }
                 if (qualityText) lines.push(qualityText);
             }
@@ -315,15 +316,43 @@
         unmuteIfWanted();
     }
     // Sound on needs play() to be allowed unmuted; if it isn't, stay muted and say so.
+    // The phone decides what the audio track carries (silence while its device audio is off), so
+    // the TV always plays it. If Chrome refuses unmuted playback, the picture plays muted and the
+    // sound goes through Web Audio instead (the stream stays attached to the element, which Chrome
+    // needs to pull remote WebRTC audio).
+    let audioRoute = 'none', audioError = null, audioCtx = null, audioNode = null;
     function unmuteIfWanted() {
-        if (!mirrorMode.audio) { video.muted = true; audioPlayBlocked = false; return; }
         video.muted = false;
+        video.volume = 1;
         if (!video.srcObject) return;
-        video.play().then(() => { audioPlayBlocked = false; }).catch(e => {
+        video.play().then(() => {
+            audioPlayBlocked = false; audioError = null;
+            audioRoute = video.muted ? 'muted' : 'element';
+            if (audioNode) { try { audioNode.disconnect(); } catch (e) {} audioNode = null; }
+        }).catch(e => {
             console.error('unmuted play() refused:', e);
-            audioPlayBlocked = true;
-            video.muted = true; video.play().catch(() => {});
+            audioPlayBlocked = true; audioError = (e && e.name) || String(e);
+            video.muted = true;
+            video.play().catch(() => {});
+            playThroughWebAudio();
         });
+    }
+    function playThroughWebAudio() {
+        try {
+            const stream = video.srcObject;
+            if (!stream || stream.getAudioTracks().length === 0) { audioRoute = 'muted'; return; }
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!audioCtx) audioCtx = new AC();
+            if (audioNode) { try { audioNode.disconnect(); } catch (e) {} }
+            audioNode = audioCtx.createMediaStreamSource(stream);
+            audioNode.connect(audioCtx.destination);
+            const settle = () => { audioRoute = audioCtx.state === 'running' ? 'webaudio' : 'muted'; };
+            audioCtx.resume().then(settle, settle);
+            settle();
+        } catch (e) {
+            console.error('Web Audio fallback failed:', e);
+            audioRoute = 'muted'; audioError = (audioError || '') + ' / webaudio: ' + ((e && e.name) || e);
+        }
     }
 
     function createPeer() {
@@ -347,7 +376,6 @@
             document.body.classList.add('streaming');
             lastAudio = null;
             unmuteIfWanted();
-            if (!mirrorMode.audio) video.play().catch(e => console.error('play() failed:', e));
 
             if (statsTimer) clearInterval(statsTimer);
             lastIn = null;
