@@ -134,10 +134,11 @@
 <div class="container">
   <div class="ring"><div class="dot"></div></div>
   <div class="title">ShileiCast</div>
-  <div class="version">v0.9.2 · 2026-11-29 · Mirroring sound: always unmuted, Web Audio fallback</div>
+  <div class="version">v0.9.3 · 2026-11-29 · Mirroring sound: own player, not tied to the picture</div>
   <div id="status">Status: loading…</div>
 </div>
-<video id="remote" autoplay playsinline></video>
+<video id="remote" autoplay playsinline muted></video>
+<audio id="remoteAudio" autoplay></audio>
 <div id="stats"></div>
 <cast-media-player id="player"></cast-media-player>
 <div id="yt"><div id="ytPlayer"></div></div>
@@ -274,9 +275,9 @@
                                    jitterMs: n(jbMs), decodeMs: n(decMs),
                                    audioPackets: prevA ? aPkts - prevA.pkts : 0, audioLevel: aLevel,
                                    audioEnergy: prevA ? aEnergy - prevA.energy : 0,
-                                   muted: video.muted, audioBlocked: audioPlayBlocked,
-                                   audioRoute, audioError, paused: video.paused });
-                    if (audioIn) lines.push(`audio ${prevA ? aPkts - prevA.pkts : 0} pkts · level ${aLevel != null ? aLevel.toFixed(2) : '-'} · via ${audioRoute}${video.muted ? ' · element muted' : ''}${audioError ? ' · ' + audioError : ''}`);
+                                   muted: audioEl.muted, audioBlocked: audioPlayBlocked,
+                                   audioRoute, audioError, paused: audioEl.paused });
+                    if (audioIn) lines.push(`audio ${prevA ? aPkts - prevA.pkts : 0} pkts · level ${aLevel != null ? aLevel.toFixed(2) : '-'} · via ${audioRoute}${audioEl.muted ? ' · element muted' : ''}${audioError ? ' · ' + audioError : ''}`);
                 }
                 if (qualityText) lines.push(qualityText);
             }
@@ -294,6 +295,7 @@
         // A paused mirror keeps its message (the phone reconnects when it comes back).
         document.body.classList.remove('streaming');
         video.style.display = 'none';
+        audioEl.srcObject = null;
         if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
     }
 
@@ -304,8 +306,10 @@
     let mirrorReceivers = [];
     function applyLatency(receiver) {
         // jitterBufferTarget (newer Chrome, ms) and playoutDelayHint (older Cast firmware, s)
-        // are both hints; unsupported ones are ignored.
-        const ms = mirrorMode.lowLatency ? 0 : 120;
+        // are both hints; unsupported ones are ignored. Sound always keeps a small buffer: with
+        // none, every Wi-Fi hiccup is papered over with concealment (crackle, gaps).
+        const isAudio = receiver.track && receiver.track.kind === 'audio';
+        const ms = isAudio ? 120 : (mirrorMode.lowLatency ? 0 : 120);
         try {
             if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = ms;
             if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = ms / 1000;
@@ -315,31 +319,35 @@
         mirrorReceivers.forEach(applyLatency);
         unmuteIfWanted();
     }
-    // Sound on needs play() to be allowed unmuted; if it isn't, stay muted and say so.
-    // The phone decides what the audio track carries (silence while its device audio is off), so
-    // the TV always plays it. If Chrome refuses unmuted playback, the picture plays muted and the
-    // sound goes through Web Audio instead (the stream stays attached to the element, which Chrome
-    // needs to pull remote WebRTC audio).
+    // Device audio has its own stream and its own <audio> element: when sound and picture share a
+    // stream, Chrome keeps re-timing the sound to stay in sync with the (constantly varying) screen
+    // video, which comes out crackly and warbly. The phone decides what the track carries
+    // (silence while its device audio is off), so the TV always plays it. If Chrome refuses
+    // unmuted playback, the sound goes through Web Audio instead (the stream stays attached to the
+    // element, which Chrome needs to pull remote WebRTC audio).
+    const audioEl = document.getElementById('remoteAudio');
     let audioRoute = 'none', audioError = null, audioCtx = null, audioNode = null;
     function unmuteIfWanted() {
-        video.muted = false;
-        video.volume = 1;
-        if (!video.srcObject) return;
-        video.play().then(() => {
+        video.muted = true;                       // the picture never carries sound
+        if (video.srcObject) video.play().catch(() => {});
+        audioEl.muted = false;
+        audioEl.volume = 1;
+        if (!audioEl.srcObject) return;
+        audioEl.play().then(() => {
             audioPlayBlocked = false; audioError = null;
-            audioRoute = video.muted ? 'muted' : 'element';
+            audioRoute = audioEl.muted ? 'muted' : 'element';
             if (audioNode) { try { audioNode.disconnect(); } catch (e) {} audioNode = null; }
         }).catch(e => {
-            console.error('unmuted play() refused:', e);
+            console.error('unmuted audio play() refused:', e);
             audioPlayBlocked = true; audioError = (e && e.name) || String(e);
-            video.muted = true;
-            video.play().catch(() => {});
+            audioEl.muted = true;
+            audioEl.play().catch(() => {});
             playThroughWebAudio();
         });
     }
     function playThroughWebAudio() {
         try {
-            const stream = video.srcObject;
+            const stream = audioEl.srcObject;
             if (!stream || stream.getAudioTracks().length === 0) { audioRoute = 'muted'; return; }
             const AC = window.AudioContext || window.webkitAudioContext;
             if (!audioCtx) audioCtx = new AC();
@@ -363,15 +371,14 @@
             mirrorReceivers.push(event.receiver);
             applyLatency(event.receiver);
             document.body.classList.remove('mirror-paused');
-            if (event.track.kind !== 'video') {         // device audio: plays through the same element
+            if (event.track.kind !== 'video') {         // device audio: its own player
+                audioEl.srcObject = new MediaStream([event.track]);
                 unmuteIfWanted();
                 return;
             }
 
             setStatus('Status: track received — playing', true);
-            video.srcObject = event.streams.length > 0
-                ? event.streams[0]
-                : new MediaStream([event.track]);
+            video.srcObject = new MediaStream([event.track]);
             video.style.display = 'block';
             document.body.classList.add('streaming');
             lastAudio = null;
