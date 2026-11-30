@@ -2,153 +2,145 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>ShileiCast Receiver</title>
+  <title>Projector</title>
   <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
   <style>
+    /*
+     * Design tokens mirror the iOS sender's dark palette (DesignSystem/Palette.swift):
+     *   graphite surface + navy accent + warm-neutral background.
+     * TVs are viewed in dim rooms, so every surface is the "dark variant".
+     */
+    :root {
+      --bg:         #1a1618;   /* near-black with a warm tilt (matches app dark BG #231F20) */
+      --surface:    #2e292a;   /* PJPalette.graphite dark */
+      --text:       #f5f6f7;   /* primary text on dark */
+      --text-dim:   #a7b6b9;   /* secondary text */
+      --text-muted: #545d5e;   /* tertiary / disabled */
+      --accent:     #8fb3d9;   /* navy on dark (PJAccent.navy dark variant) */
+      --error:      #ff5a6a;   /* PJPalette.liveDot */
+    }
     * { margin: 0; padding: 0; box-sizing: border-box; }
-    body { background: #0a0a0f; color: #fff; font-family: monospace; height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; overflow: hidden; }
-
-    /* Animated background gradient */
-    body::before {
-      content: '';
-      position: fixed; inset: 0;
-      background: radial-gradient(ellipse at 20% 50%, #1a003a 0%, transparent 60%),
-                  radial-gradient(ellipse at 80% 50%, #003a1a 0%, transparent 60%);
-      animation: bgshift 6s ease-in-out infinite alternate;
-      z-index: 0;
-    }
-    @keyframes bgshift {
-      from { opacity: 0.6; }
-      to   { opacity: 1; }
+    html, body { height: 100%; }
+    body {
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      font-feature-settings: "cv11", "ss01";
+      height: 100vh; overflow: hidden;
+      display: flex; align-items: center; justify-content: center;
     }
 
-    .container { position: relative; z-index: 1; text-align: center; width: 100%; padding: 40px; }
+    /* ── Idle splash: "Ready to cast" lockup that matches the iOS app brand ─ */
+    .brand { display: flex; flex-direction: column; align-items: center; gap: 28px; }
+    .brand__mark {
+      width: 128px; height: 128px;
+      background: var(--surface);
+      border-radius: 28px;
+      display: flex; align-items: center; justify-content: center;
+      color: var(--accent);
+    }
+    .brand__mark svg { width: 68px; height: 68px; }
+    .brand__name { font-size: 48px; font-weight: 500; letter-spacing: -0.015em; }
+    .brand__tag { font-size: 20px; font-weight: 400; color: var(--text-dim); letter-spacing: 0.01em; }
 
-    /* Pulsing ring */
-    .ring {
-      width: 180px; height: 180px;
-      border-radius: 50%;
-      border: 4px solid rgba(0,255,120,0.15);
-      margin: 0 auto 40px;
-      position: relative;
-      animation: spin 8s linear infinite;
-    }
-    .ring::before, .ring::after {
-      content: '';
-      position: absolute; inset: 12px;
-      border-radius: 50%;
-      border: 2px solid transparent;
-    }
-    .ring::before {
-      border-top-color: #00ff78;
-      border-right-color: #00ff78;
-      animation: spin 2s linear infinite;
-    }
-    .ring::after {
-      border-bottom-color: #00aaff;
-      border-left-color: #00aaff;
-      animation: spin 3s linear infinite reverse;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-
-    /* Dot in center of ring */
-    .dot {
-      position: absolute; top: 50%; left: 50%;
-      transform: translate(-50%, -50%);
-      width: 24px; height: 24px;
-      border-radius: 50%;
-      background: #00ff78;
-      box-shadow: 0 0 20px #00ff78, 0 0 40px #00ff7844;
-      animation: pulse 2s ease-in-out infinite;
-    }
-    @keyframes pulse {
-      0%, 100% { transform: translate(-50%,-50%) scale(1); opacity: 1; }
-      50%       { transform: translate(-50%,-50%) scale(1.4); opacity: 0.6; }
-    }
-
-    .title { font-size: 2rem; font-weight: bold; letter-spacing: 0.15em; color: #00ff78; margin-bottom: 8px; }
-    .version { font-size: 0.75rem; color: #444; letter-spacing: 0.1em; margin-bottom: 40px; }
-
-    #status {
-      font-size: 1.1rem; color: #00ff78;
-      background: rgba(0,255,120,0.08);
-      border: 1px solid rgba(0,255,120,0.2);
-      border-radius: 8px;
-      padding: 14px 28px;
-      display: inline-block;
-      min-width: 420px;
-      letter-spacing: 0.05em;
-      transition: all 0.4s ease;
-    }
-    #status.active {
-      color: #00aaff;
-      border-color: rgba(0,170,255,0.4);
-      background: rgba(0,170,255,0.08);
-      box-shadow: 0 0 24px rgba(0,170,255,0.15);
-    }
-
-    video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; display: none; z-index: 10; }
-
-    /* While streaming: remove the splash entirely so the Chromecast GPU/CPU only
-       composites the video. The animations above (full-screen gradient, spinning
-       ring, box-shadow pulse) otherwise keep repainting behind the video and
-       starve decode/render → visible lag. */
+    /* While streaming / playing media, hide the splash entirely so the
+       Chromecast GPU/CPU only composites the content — the old animated
+       gradient + spinning ring starved decode on busy streams. */
     body.streaming, body.media { background: #000; }
-    body.streaming::before, body.media::before { display: none; animation: none; }
-    body.streaming .container, body.media .container { display: none; }
-    body.streaming .container *, body.media .container * { animation: none; }
+    body.streaming .brand, body.media .brand { display: none; }
 
-    /* Media mode (web video / YouTube casting) */
-    cast-media-player { display: none; position: fixed; inset: 0; z-index: 10; --theme-hue: 210; --splash-image: none; }
+    /* ── Media surfaces (behaviour unchanged, cosmetic tokens only) ──────── */
+    video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain;
+            background: #000; display: none; z-index: 10; }
+    cast-media-player { display: none; position: fixed; inset: 0; z-index: 10;
+                        --theme-hue: 210; --splash-image: none; }
     body.media.direct cast-media-player { display: block; }
     #yt { display: none; position: fixed; inset: 0; z-index: 12; background: #000; }
     body.media.youtube #yt { display: block; }
     #yt iframe { width: 100%; height: 100%; border: 0; }
-    /* Library photos and document pages: two layers so slides crossfade */
-    #imageStage { display: none; position: fixed; inset: 0; z-index: 10; background: #000; transition: transform 0.12s linear; }
+    /* Library photos, document pages, and live-sketch frames: two layers so updates crossfade */
+    #imageStage { display: none; position: fixed; inset: 0; z-index: 10; background: #000;
+                  transition: transform 0.12s linear; }
     body.media.image #imageStage { display: block; }
     #imageStage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
-                      opacity: 0; transition: opacity 0.6s ease, transform 0.12s linear; }
+                      opacity: 0; transition: opacity 0.1s linear, transform 0.12s linear; }
     #imageStage img.show { opacity: 1; }
+
     #mediaError {
       display: none; position: fixed; left: 50%; bottom: 48px; transform: translateX(-50%); z-index: 20;
-      background: rgba(191,25,42,0.92); color: #fff; padding: 12px 20px; border-radius: 10px; font-size: 1rem;
+      background: rgba(255, 90, 106, 0.95); color: #fff;
+      padding: 14px 22px; border-radius: 10px; font-size: 1rem;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+      font-family: inherit;
     }
-
     #mirrorPaused {
-      display: none; position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,0.72);
-      color: #fff; font-size: 1.6rem; text-align: center; align-items: center; justify-content: center;
-      flex-direction: column; gap: 14px;
+      display: none; position: fixed; inset: 0; z-index: 30; background: rgba(0, 0, 0, 0.78);
+      color: var(--text); font-size: 1.6rem; text-align: center;
+      align-items: center; justify-content: center; flex-direction: column; gap: 14px;
     }
-    #mirrorPaused small { font-size: 1rem; color: #bbb; }
+    #mirrorPaused small { font-size: 1rem; color: var(--text-dim); }
     body.mirror-paused #mirrorPaused { display: flex; }
-    #stats {
-      position: fixed; left: 12px; bottom: 12px; z-index: 11;
-      font-size: 0.8rem; color: #0f0; background: rgba(0,0,0,0.6);
-      padding: 4px 8px; border-radius: 4px; display: none; white-space: pre;
+
+    /* ── Debug overlays ───────────────────────────────────────────────────
+       Hidden by default so the production receiver stays clean. The phone
+       sends {type:"media.debug", enabled:true/false} on the media namespace
+       to toggle them — only the DEBUG build of the sender exposes the UI
+       for this. */
+    #status, #stats, #build {
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      display: none;
     }
-    body.streaming #stats { display: block; }
+    #status {
+      position: fixed; top: 16px; left: 16px; z-index: 50;
+      background: rgba(0, 0, 0, 0.6); color: var(--accent);
+      padding: 6px 10px; border-radius: 6px; font-size: 0.8rem;
+      max-width: 50vw; letter-spacing: 0.02em;
+    }
+    #stats {
+      position: fixed; left: 16px; bottom: 16px; z-index: 50;
+      background: rgba(0, 0, 0, 0.65); color: #9fe7a0;
+      padding: 6px 10px; border-radius: 6px; font-size: 0.75rem;
+      white-space: pre; letter-spacing: 0.02em;
+    }
+    #build {
+      position: fixed; right: 16px; bottom: 16px; z-index: 50;
+      color: var(--text-muted); font-size: 0.72rem;
+    }
+    body.debug #status          { display: inline-block; }
+    body.debug #build           { display: block; }
+    body.debug.streaming #stats { display: block; }
   </style>
 </head>
 <body>
-<div class="container">
-  <div class="ring"><div class="dot"></div></div>
-  <div class="title">ShileiCast</div>
-  <div class="version">v0.9.3 · 2026-11-29 · Mirroring sound: own player, not tied to the picture</div>
-  <div id="status">Status: loading…</div>
+<div class="brand">
+  <div class="brand__mark">
+    <!-- Material "cast" glyph (three arcs + corner square): the universally
+         recognised casting symbol. Kept as inline SVG so the receiver has no
+         external image dependencies. -->
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.93-11-11-11z"/>
+    </svg>
+  </div>
+  <div class="brand__name">Projector</div>
+  <div class="brand__tag">Ready to cast</div>
 </div>
 <video id="remote" autoplay playsinline muted></video>
 <audio id="remoteAudio" autoplay></audio>
-<div id="stats"></div>
 <cast-media-player id="player"></cast-media-player>
 <div id="yt"><div id="ytPlayer"></div></div>
 <div id="imageStage"><img id="imgA" alt=""><img id="imgB" alt=""></div>
 <div id="mediaError"></div>
 <div id="mirrorPaused">Mirroring paused<small>Open Projector on your iPhone to continue</small></div>
+<div id="status">idle</div>
+<div id="stats"></div>
+<!-- NOTE: Bump this version string every time receiver.html changes.
+     scripts/deploy-receiver.sh reads it to detect deploys (and refuses to
+     push if it didn't change), and the live receiver shows it bottom-right
+     when debug mode is on. -->
+<div id="build">Projector receiver · v1.19.4</div>
 
 <script>
   
-    const NAMESPACE = 'urn:x-cast:com.shilei.cast.webrtc';
+    const NAMESPACE = 'urn:x-cast:com.projector.webrtc';
     const statusEl  = document.getElementById('status');
     const video     = document.getElementById('remote');
 
@@ -468,7 +460,7 @@
     // Library documents arrive as images too: the phone draws each screen of pages as a JPEG.
     // item = {id, kind:'direct'|'youtube'|'image', url, contentType, title, poster, youtubeID, hlsSegmentFormat,
     //         slideSeconds (images: seconds on screen; absent = stay until Next)}
-    const MEDIA_NS = 'urn:x-cast:com.shilei.cast.media';
+    const MEDIA_NS = 'urn:x-cast:com.projector.media';
 
     const Media = (() => {
         const pm = context.getPlayerManager();
@@ -856,6 +848,9 @@
             else if (msg.type === 'media.hello') broadcast();
             else if (msg.type === 'media.present' && msg.item) present(msg.item, msg.preload, msg.view);
             else if (msg.type === 'media.view') setView(msg.view);
+            // DEBUG-only from the sender (SettingsView's Debug card). Toggles the
+            // #status / #stats / #build overlays — hidden by default in production.
+            else if (msg.type === 'media.debug') document.body.classList.toggle('debug', !!msg.enabled);
         });
 
         // ── When every phone has gone ──
